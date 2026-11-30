@@ -1,5 +1,7 @@
 # esphome-airplay
 
+[![CI](https://github.com/gheine/esphome-airplay/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gheine/esphome-airplay/actions/workflows/ci.yml)
+
 An [ESPHome](https://esphome.io) external component that turns an ESP32 speaker into an AirPlay 1 (RAOP) receiver.
 iPhones, iPads and Macs see it in the AirPlay picker and stream to it directly. It plugs into ESPHome's
 `speaker_source` media player as a `media_source`, so it shares the speaker with
@@ -203,6 +205,8 @@ sender's volume slider from Home Assistant.
   regenerates the test fixture with Apple's encoder from a checkout of [philippe44/alac](https://github.com/philippe44/alac).
 - Build check: `esphome compile example/speaker.yaml` (needs an `example/secrets.yaml` with `wifi_ssid` and
   `wifi_password`).
+- [CI](.github/workflows/ci.yml) runs both host tests and the build check on every push and pull request, and fails
+  on any compiler warning in `airplay`, `airplay_raop` or `airplay_alac`.
 - Design notes are in [`docs/NOTES.md`](docs/NOTES.md).
 
 ## License

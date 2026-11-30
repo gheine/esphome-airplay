@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  host-tests:
+    name: Host tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # UBSan only reports by default; halting makes a finding fail the test
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: ALAC decoder
+        run: make -C tests/alac test
+
+      - name: DMAP parser
+        run: make -C tests/dmap test
+
+  firmware:
+    name: Firmware build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ESPHOME_ESP_IDF_PREFIX: ~/.esphome-idf
+      # CI would otherwise install the toolchains of every ESP32 variant
+      ESPHOME_IDF_DEFAULT_TARGETS: esp32s3
+      CCACHE_MAXSIZE: 1G
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        id: python
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install ESPHome
+        run: pip install -r requirements.txt
+
+      - name: Install ccache
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends ccache
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+
+      # The ESP-IDF version follows the pinned ESPHome release, and its Python env links to the runner's interpreter
+      - name: Restore ESP-IDF
+        id: idf-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.esphome-idf
+          key: ${{ runner.os }}-esp-idf-${{ env.ESPHOME_IDF_DEFAULT_TARGETS }}-${{ hashFiles('requirements.txt') }}-py${{ steps.python.outputs.python-version }}
+
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.ccache
+          key: ${{ runner.os }}-ccache-${{ hashFiles('requirements.txt') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ runner.os }}-ccache-${{ hashFiles('requirements.txt') }}-
+
+      - name: Create secrets
+        run: |
+          cat > example/secrets.yaml <<'EOF'
+          wifi_ssid: ci
+          wifi_password: ci-password
+          EOF
+
+      - name: Validate config
+        run: esphome config example/speaker.yaml
+
+      - name: Compile
+        run: esphome compile example/speaker.yaml 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # Saved before the warning check, so a run that fails it still keeps the toolchain and the objects
+      - name: Save ESP-IDF
+        if: steps.idf-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.esphome-idf
+          key: ${{ steps.idf-cache.outputs.cache-primary-key }}
+
+      - name: Save ccache
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
+      - name: Check for warnings in our components
+        run: |
+          sed 's/\x1b\[[0-9;]*[mK]//g' "$RUNNER_TEMP/build.log" \
+            | grep -E 'components/airplay(_raop|_alac)?/[^: ]+:[0-9]+:([0-9]+:)? warning:' \
+            | sort -u > "$RUNNER_TEMP/warnings.txt" || true
+          if [ -s "$RUNNER_TEMP/warnings.txt" ]; then
+            cat "$RUNNER_TEMP/warnings.txt"
+            exit 1
+          fi
