@@ -1,0 +1,83 @@
+esphome:
+  name: airplay-speaker
+  friendly_name: AirPlay Speaker
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+external_components:
+  - source: { type: local, path: ../components }
+
+logger:
+api:
+ota:
+  - platform: esphome
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+i2s_audio: # pins for your board and DAC wiring
+  - id: i2s_out
+    i2s_bclk_pin: GPIO5
+    i2s_lrclk_pin: GPIO6
+
+speaker:
+  - platform: i2s_audio
+    id: i2s_speaker
+    i2s_audio_id: i2s_out
+    dac_type: external
+    i2s_dout_pin: GPIO7
+    channel: stereo
+
+sendspin:
+
+media_source:
+  - platform: sendspin
+    id: sendspin_source
+  - platform: airplay
+    id: airplay_source # shown as the friendly_name in the AirPlay picker
+
+media_player:
+  - platform: speaker_source
+    id: speaker_player
+    name: Speaker
+    media_pipeline:
+      speaker: i2s_speaker
+      sources:
+        - sendspin_source
+        - airplay_source
+
+binary_sensor:
+  - platform: airplay
+    name: AirPlay Active
+
+text_sensor:
+  - platform: airplay
+    type: sender
+    name: AirPlay Sender
+  - platform: airplay
+    type: title
+    name: AirPlay Title
+  - platform: airplay
+    type: artist
+    name: AirPlay Artist
+  - platform: airplay
+    type: album
+    name: AirPlay Album
+
+# Home Assistant's media card has play and pause; next and previous reach the media player through actions
+button:
+  - platform: template
+    name: Previous Track
+    on_press:
+      - media_player.previous: speaker_player
+  - platform: template
+    name: Next Track
+    on_press:
+      - media_player.next: speaker_player
