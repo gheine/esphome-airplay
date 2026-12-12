@@ -76,7 +76,7 @@ A complete device is in [`example/speaker.yaml`](example/speaker.yaml).
 | `buffer_size` | `720896` | Jitter buffer in bytes, allocated in PSRAM: 720896 to 1441792 (512 to 1024 packets of 1408 bytes, about 4 to 8 s). Only a power-of-two number of packets is used, so values between the two ends add nothing |
 | `task_stack_in_psram` | `false` | Put the RTSP, RTP and output task stacks in PSRAM. The session contexts (about 18 KB) go to PSRAM either way |
 
-One `airplay` media source per device.
+One `airplay` media source per device, in the sources of exactly one `speaker_source` pipeline.
 
 ### Sensors
 
@@ -87,6 +87,18 @@ One `airplay` media source per device.
     some apps send nothing). Cut to 127 bytes.
 
   All are empty while no sender is streaming. Artwork is not supported.
+- `sensor` platform `airplay`, chosen with `type`: diagnostic counters since boot, to tell Wi-Fi trouble from an
+  output that cannot keep up. Published at most once a second.
+  - `lost_packets`: packets that never arrived in time and played as silence.
+  - `late_packets`: packets dropped because they were already due when they left the jitter buffer.
+  - `recovered_packets`: packets that went missing and came back through a resend request.
+  - `decode_errors`: packets that did not decode and played as silence.
+  - `dropped_packets`: decoded packets dropped because the output fell behind.
+  - `drift_corrections`: frames dropped or repeated to keep the sender's and the DAC's clocks in step; a steady
+    trickle is normal.
+
+When the sender skips, seeks or pauses, the receiver also drops what the speaker has buffered, so the change is heard
+at once instead of after the speaker's buffer (about 500 ms) has played out.
 
 ### Remote control
 

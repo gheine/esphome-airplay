@@ -44,6 +44,7 @@ Local changes, each marked `// esphome-airplay:` in the source:
 | `rtp.c` | frames leave the jitter buffer only within `hold` ms of their playtime; a 20 ms timer also pushes due frames when no packet arrives (stall detection rescaled to 30 s) |
 | `rtp.c` | at most 12 fmtp values; frame sizes above a packet's capacity and formats other than 16-bit stereo are refused; a packet that does not decode plays as silence |
 | `rtp.c` | the jitter buffer holds a power of two of frames (512 or 1024), so `BUFIDX` does not collide when the sequence number wraps |
+| `rtp.c`, `raop_sink.h` | new `RAOP_PACKET` event for each packet that is lost, late, recovered or does not decode, for the component's diagnostic counters |
 | `util.c` | `http_parse`: the method is read into at most 15 characters, at most 23 headers, Content-Length 0 to 16 KB, the body allocation is checked and a short body fails the request; `kd_add` skips a missing value (no CSeq) |
 | `util.c` | `get_localhost()` uses `esp_netif` instead of the removed `tcpip_adapter` |
 | `platform.h` | `min`/`max` macros hidden from C++; `raop_alloc_context()` and `raop_alloc_task_stack()` declarations |
