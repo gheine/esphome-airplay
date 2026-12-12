@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. Versions are git tags, used as
 `github://gheine/esphome-airplay@<version>`.
 
-## Unreleased
+## 0.0.2
 
 ### Added
 
