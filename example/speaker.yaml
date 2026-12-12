@@ -71,6 +71,26 @@ text_sensor:
     type: album
     name: AirPlay Album
 
+sensor:
+  - platform: airplay
+    type: lost_packets
+    name: AirPlay Lost Packets
+  - platform: airplay
+    type: late_packets
+    name: AirPlay Late Packets
+  - platform: airplay
+    type: recovered_packets
+    name: AirPlay Recovered Packets
+  - platform: airplay
+    type: decode_errors
+    name: AirPlay Decode Errors
+  - platform: airplay
+    type: dropped_packets
+    name: AirPlay Dropped Packets
+  - platform: airplay
+    type: drift_corrections
+    name: AirPlay Drift Corrections
+
 # Home Assistant's media card has play and pause; next and previous reach the media player through actions
 button:
   - platform: template

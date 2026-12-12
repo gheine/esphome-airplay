@@ -10,10 +10,14 @@
 #ifdef USE_BINARY_SENSOR
 #include "esphome/components/binary_sensor/binary_sensor.h"
 #endif
+#ifdef USE_SENSOR
+#include "esphome/components/sensor/sensor.h"
+#endif
 #ifdef USE_TEXT_SENSOR
 #include "esphome/components/text_sensor/text_sensor.h"
 #endif
 #include "esphome/components/ring_buffer/ring_buffer.h"
+#include "esphome/components/speaker/speaker.h"
 #include "esphome/core/component.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/static_task.h"
@@ -30,6 +34,16 @@ namespace esphome::airplay {
 enum class TrackField : uint8_t { TITLE, ARTIST, ALBUM };
 static constexpr size_t TRACK_FIELD_COUNT = 3;
 
+enum class StreamCounter : uint8_t {
+  LOST_PACKETS,
+  LATE_PACKETS,
+  RECOVERED_PACKETS,
+  DECODE_ERRORS,
+  DROPPED_PACKETS,
+  DRIFT_CORRECTIONS,
+};
+static constexpr size_t STREAM_COUNTER_COUNT = 6;
+
 class AirPlayMediaSource : public Component, public media_source::MediaSource {
  public:
   float get_setup_priority() const override;
@@ -42,8 +56,14 @@ class AirPlayMediaSource : public Component, public media_source::MediaSource {
   void set_port(uint16_t port) { this->port_ = port; }
   void set_buffer_size(size_t buffer_size) { this->buffer_size_ = buffer_size; }
   void set_task_stack_in_psram(bool task_stack_in_psram) { this->task_stack_in_psram_ = task_stack_in_psram; }
+  void set_speaker(speaker::Speaker *speaker) { this->speaker_ = speaker; }
 #ifdef USE_BINARY_SENSOR
   void set_active_binary_sensor(binary_sensor::BinarySensor *sensor) { this->active_binary_sensor_ = sensor; }
+#endif
+#ifdef USE_SENSOR
+  void set_counter_sensor(StreamCounter counter, sensor::Sensor *sensor) {
+    this->counter_sensors_[static_cast<size_t>(counter)] = sensor;
+  }
 #endif
 #ifdef USE_TEXT_SENSOR
   void set_sender_text_sensor(text_sensor::TextSensor *sensor) { this->sender_text_sensor_ = sensor; }
@@ -83,6 +103,9 @@ class AirPlayMediaSource : public Component, public media_source::MediaSource {
   void publish_track_();
   void send_remote_command_(DacpCommand command);
   bool report_dropped_audio_();
+  void count_(StreamCounter counter);
+  bool publish_counters_();
+  bool sync_speaker_flush_();
   void open_session_(uint32_t generation);
   void end_session_();
   void request_start_();
@@ -116,6 +139,9 @@ class AirPlayMediaSource : public Component, public media_source::MediaSource {
   std::atomic<bool> volume_changed_{false};
   std::atomic<uint32_t> dropped_bytes_{0};
   std::atomic<bool> track_changed_{false};
+  // Since boot; any thread counts, loop() publishes
+  std::atomic<uint32_t> counters_[STREAM_COUNTER_COUNT]{};
+  std::atomic<bool> counters_changed_{false};
   // Guards what the RTSP thread announces: the sender's name and remote control, and the track playing
   Mutex sender_lock_;
   char sender_name_[MAX_SENDER_LENGTH]{};
@@ -126,6 +152,10 @@ class AirPlayMediaSource : public Component, public media_source::MediaSource {
   std::atomic<bool> playing_{false};
   // Queued PCM is stale (skip, seek, pause or a new session) and the output task discards it
   std::atomic<bool> flush_requested_{false};
+  // The sender skipped, sought or paused: the output waits until loop() has emptied the speaker of the stale audio
+  std::atomic<bool> speaker_flush_pending_{false};
+  // The output task waits out the speaker flush and writes nothing; a write in flight would restart a stopped speaker
+  std::atomic<bool> output_parked_{false};
 
   // Output task only, except played_frames_, which the speaker's playback callback adds to
   uint32_t written_frames_{0};
@@ -146,6 +176,8 @@ class AirPlayMediaSource : public Component, public media_source::MediaSource {
   // What the other sources were playing at; the player returns to it when AirPlay ends
   optional<PlayerLevel> level_before_session_;
   uint32_t last_drop_report_ms_{0};
+  uint32_t last_counter_publish_ms_{0};
+  bool speaker_stop_sent_{false};
   std::string sender_;
   DacpClient dacp_{this};
   // The session a STOP ended; its sender is disconnected once the DACP pause has been answered
@@ -154,11 +186,15 @@ class AirPlayMediaSource : public Component, public media_source::MediaSource {
 #ifdef USE_BINARY_SENSOR
   binary_sensor::BinarySensor *active_binary_sensor_{nullptr};
 #endif
+#ifdef USE_SENSOR
+  sensor::Sensor *counter_sensors_[STREAM_COUNTER_COUNT]{};
+#endif
 #ifdef USE_TEXT_SENSOR
   text_sensor::TextSensor *sender_text_sensor_{nullptr};
   text_sensor::TextSensor *track_text_sensors_[TRACK_FIELD_COUNT]{};
 #endif
 
+  speaker::Speaker *speaker_{nullptr};
   std::string service_name_;
   size_t buffer_size_{0};
   uint16_t port_{5000};

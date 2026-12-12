@@ -40,6 +40,7 @@ static constexpr float DRIFT_AVERAGE_WEIGHT = 1.0f / 32;
 static constexpr uint32_t START_TIMEOUT_MS = 5000;
 static constexpr char START_TIMEOUT_NAME[] = "start";
 static constexpr uint32_t DROP_REPORT_INTERVAL_MS = 5000;
+static constexpr uint32_t COUNTER_PUBLISH_INTERVAL_MS = 1000;
 // Ample for a DACP round trip on the local network; a sender that does not answer is still disconnected promptly
 static constexpr uint32_t SENDER_PAUSE_TIMEOUT_MS = 1000;
 static constexpr char DISCONNECT_TIMEOUT_NAME[] = "disconnect";
@@ -74,6 +75,19 @@ static bool raop_command_callback(raop_event_t event, ...) {
 
 static void raop_data_callback(const u8_t *data, size_t length, u32_t playtime) {
   active_instance->on_raop_audio(data, length);
+}
+
+static StreamCounter packet_counter(raop_packet_t packet) {
+  switch (packet) {
+    case RAOP_PACKET_LOST:
+      return StreamCounter::LOST_PACKETS;
+    case RAOP_PACKET_LATE:
+      return StreamCounter::LATE_PACKETS;
+    case RAOP_PACKET_RECOVERED:
+      return StreamCounter::RECOVERED_PACKETS;
+    default:
+      return StreamCounter::DECODE_ERRORS;
+  }
 }
 
 // After the mdns component, which initialises the ESP-IDF mDNS responder that RAOP registers with
@@ -119,12 +133,14 @@ void AirPlayMediaSource::setup() {
     return;
   }
   this->publish_session_(false);
+  this->counters_changed_ = true;
 }
 
 // Runs only while the RAOP threads have changed something; they re-enable it
 void AirPlayMediaSource::loop() {
   this->sync_session_();
   this->sync_sender_pause_();
+  const bool speaker_flushed = this->sync_speaker_flush_();
   this->sync_sender_volume_();
   this->sync_track_();
   if (this->stalled_.exchange(false)) {
@@ -136,7 +152,9 @@ void AirPlayMediaSource::loop() {
     this->cancel_timeout(DISCONNECT_TIMEOUT_NAME);
     this->disconnect_paused_sender_();
   }
-  if (this->report_dropped_audio_() && !dacp_busy) {
+  const bool drops_reported = this->report_dropped_audio_();
+  const bool counters_published = this->publish_counters_();
+  if (speaker_flushed && drops_reported && counters_published && !dacp_busy) {
     this->disable_loop();
   }
 }
@@ -164,6 +182,14 @@ void AirPlayMediaSource::dump_config() {
   LOG_TEXT_SENSOR("  ", "Title", this->track_text_sensors_[static_cast<size_t>(TrackField::TITLE)]);
   LOG_TEXT_SENSOR("  ", "Artist", this->track_text_sensors_[static_cast<size_t>(TrackField::ARTIST)]);
   LOG_TEXT_SENSOR("  ", "Album", this->track_text_sensors_[static_cast<size_t>(TrackField::ALBUM)]);
+#endif
+#ifdef USE_SENSOR
+  static constexpr const char *COUNTER_NAMES[STREAM_COUNTER_COUNT] = {
+      "Lost Packets", "Late Packets", "Recovered Packets", "Decode Errors", "Dropped Packets", "Drift Corrections",
+  };
+  for (size_t counter = 0; counter < STREAM_COUNTER_COUNT; counter++) {
+    LOG_SENSOR("  ", COUNTER_NAMES[counter], this->counter_sensors_[counter]);
+  }
 #endif
 }
 
@@ -335,6 +361,63 @@ void AirPlayMediaSource::sync_track_() {
   if (this->track_changed_.exchange(false) && this->session_open_) {
     this->publish_track_();
   }
+}
+
+// THREAD CONTEXT: Main loop. The speaker is stopped only while this source owns it; after a STOP the next source may
+// be using it. Returns false while the speaker is still stopping.
+bool AirPlayMediaSource::sync_speaker_flush_() {
+  if (!this->speaker_flush_pending_) {
+    return true;
+  }
+  if (this->get_state() != media_source::MediaSourceState::IDLE) {
+    if (!this->speaker_stop_sent_) {
+      if (!this->output_parked_) {
+        return false;
+      }
+      this->speaker_->stop();
+      this->speaker_stop_sent_ = true;
+    }
+    if (!this->speaker_->is_stopped()) {
+      return false;
+    }
+  }
+  this->speaker_stop_sent_ = false;
+  this->speaker_flush_pending_ = false;
+  return true;
+}
+
+// THREAD CONTEXT: Any
+void AirPlayMediaSource::count_(StreamCounter counter) {
+  const auto index = static_cast<size_t>(counter);
+  this->counters_[index].fetch_add(1, std::memory_order_relaxed);
+#ifdef USE_SENSOR
+  if (this->counter_sensors_[index] != nullptr && !this->counters_changed_.exchange(true)) {
+    this->enable_loop_soon_any_context();
+  }
+#endif
+}
+
+// THREAD CONTEXT: Main loop. Returns false while changed counters wait for their rate-limited publish.
+bool AirPlayMediaSource::publish_counters_() {
+#ifdef USE_SENSOR
+  if (!this->counters_changed_) {
+    return true;
+  }
+  const uint32_t now = millis();
+  if (now - this->last_counter_publish_ms_ < COUNTER_PUBLISH_INTERVAL_MS) {
+    return false;
+  }
+  this->last_counter_publish_ms_ = now;
+  this->counters_changed_ = false;
+  for (size_t counter = 0; counter < STREAM_COUNTER_COUNT; counter++) {
+    auto *sensor = this->counter_sensors_[counter];
+    const auto value = static_cast<float>(this->counters_[counter].load(std::memory_order_relaxed));
+    if (sensor != nullptr && (!sensor->has_state() || sensor->state != value)) {
+      sensor->publish_state(value);
+    }
+  }
+#endif
+  return true;
 }
 
 // THREAD CONTEXT: Main loop. Returns false while dropped audio waits for its rate-limited report.
@@ -513,6 +596,10 @@ bool AirPlayMediaSource::on_raop_event(int event, va_list args) {
       }
       break;
     case RAOP_FLUSH:
+      // Set before the flush, so the output task holds back the new audio until the speaker has dropped the old
+      if (this->playing_) {
+        this->speaker_flush_pending_ = true;
+      }
       this->flush_requested_ = true;
       this->sender_paused_ = true;
       break;
@@ -539,6 +626,9 @@ bool AirPlayMediaSource::on_raop_event(int event, va_list args) {
       this->volume_changed_ = true;
       break;
     }
+    case RAOP_PACKET:
+      this->count_(packet_counter(static_cast<raop_packet_t>(va_arg(args, int))));
+      return true;
     default:
       return true;
   }
@@ -553,6 +643,7 @@ void AirPlayMediaSource::on_raop_audio(const uint8_t *data, size_t length) {
   }
   // Whole packets only, so the stream never loses its frame alignment
   if (this->pcm_buffer_->free() < length) {
+    this->count_(StreamCounter::DROPPED_PACKETS);
     if (this->dropped_bytes_.fetch_add(length) == 0) {
       this->enable_loop_soon_any_context();
     }
@@ -574,7 +665,9 @@ void AirPlayMediaSource::run_output_() {
       buffering = true;
     }
     if (buffering) {
-      if (this->pcm_buffer_->available() < PREBUFFER_SIZE) {
+      const bool speaker_flush_pending = this->speaker_flush_pending_;
+      this->output_parked_ = speaker_flush_pending;
+      if (speaker_flush_pending || this->pcm_buffer_->available() < PREBUFFER_SIZE) {
         vTaskDelay(pdMS_TO_TICKS(OUTPUT_TIMEOUT_MS));
         continue;
       }
@@ -585,6 +678,9 @@ void AirPlayMediaSource::run_output_() {
     size_t length = this->pcm_buffer_->read(chunk, OUTPUT_CHUNK_SIZE, pdMS_TO_TICKS(OUTPUT_TIMEOUT_MS));
     if (length >= 2 * BYTES_PER_FRAME) {
       const int correction = this->drift_correction_(length);
+      if (correction != 0) {
+        this->count_(StreamCounter::DRIFT_CORRECTIONS);
+      }
       if (correction < 0) {
         length -= BYTES_PER_FRAME;
       } else if (correction > 0) {

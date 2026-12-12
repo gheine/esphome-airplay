@@ -52,10 +52,11 @@ gone.
 | `RAOP_METADATA` (artist, album, title, rtptime) | RTSP thread, SET_PARAMETER with DMAP | copy into fixed buffers (cut at a UTF-8 boundary) → text sensors while the session is open |
 | `RAOP_STREAM` | RTSP thread, RECORD | session active (new generation) → `request_play_uri_("airplay://current")` |
 | `RAOP_PLAY` (playtime) | RTP thread, first packet after RECORD or FLUSH | not paused → PLAYING |
-| `RAOP_FLUSH` | RTSP thread, FLUSH (skip, seek, pause) | discard queued PCM; paused → PAUSED until `RAOP_PLAY` |
+| `RAOP_FLUSH` | RTSP thread, FLUSH (skip, seek, pause) | discard queued PCM and, while playing, the speaker's buffer; paused → PAUSED until `RAOP_PLAY` |
 | `RAOP_STOP` | RTSP thread, TEARDOWN or any session end | session inactive → IDLE; track cleared, no further remote commands |
 | `RAOP_STALLED` | RTP thread, 30 s without packets | `raop_abort()`; the abort then raises STOP |
 | `RAOP_VOLUME` (float 0–1, as double) | RTSP thread, SET_PARAMETER | clamped, coalesced → `request_mute_` / `request_volume_` |
+| `RAOP_PACKET` (lost, late, recovered, undecodable) | RTP thread, holding the jitter-buffer lock | count; `loop()` publishes the counter sensors at most once a second |
 | `RAOP_TIMING`, `RAOP_PROGRESS`, `RAOP_ARTWORK` | | ignored; the TXT record advertises `md=0` (text only), so senders send neither progress nor artwork |
 
 `data_cb(pcm, len, playtime)` is called from the RTP thread while it holds the jitter-buffer mutex, so it must not
@@ -122,6 +123,18 @@ squeezelite's `raop.c` targets mbedtls 2.x. The calls used here:
   more than 10 ms off, one frame per 704-frame chunk is dropped or repeated, the way squeezelite-esp32 skips or
   pauses frames for AirPlay (`components/squeezelite/decode_external.c`). Without playback reports nothing is
   corrected.
+- **Skip, seek and pause.** A FLUSH empties the ring buffer, but the I2S speaker still holds about 500 ms of the old
+  audio. While the source plays, `loop()` therefore stops the speaker (`speaker::Speaker::stop()` discards its buffer)
+  and the output task holds the new audio back until the speaker reports stopped; the next write starts it again.
+  `loop()` stops it only once the output task has parked: the I2S speaker's `play()` starts a speaker that is not
+  running, so a write still in flight would restart it with stale audio and the flush would never see it stopped.
+  `media_source` has no flush of its own, so the source gets the speaker of its one `speaker_source` pipeline
+  (enforced at validation). Once the source is IDLE it never stops the speaker, because the next source may be using
+  it.
+- **Diagnostic counters.** Since boot: packets rtp.c played as silence because they never came (lost), dropped
+  because they were already due (late) or got back through a resend request (recovered), packets that did not decode,
+  packets dropped because the output fell behind (ring buffer full) and drift corrections. The RTP context and its own
+  counters (reset on every FLUSH) end with the session, so rtp.c raises an event per packet instead of being polled.
 - **Playout timing.** rtp.c hands frames over only within `hold` ms of their playtime, rather than as soon as they
   are ready (about 2 s early), so the jitter buffer absorbs late packets and the PCM ring buffer stays small. The RTP
   thread also pushes on a 20 ms timer, not only when a packet arrives, so Wi-Fi gaps and the end of a stream do not

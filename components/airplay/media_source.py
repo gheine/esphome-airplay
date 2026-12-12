@@ -1,5 +1,6 @@
 import esphome.codegen as cg
 from esphome.components import media_source, psram, socket
+from esphome.components.const import CONF_SOURCES
 import esphome.config_validation as cv
 from esphome.const import (
     CONF_BUFFER_SIZE,
@@ -8,6 +9,7 @@ from esphome.const import (
     CONF_NAME,
     CONF_PLATFORM,
     CONF_PORT,
+    CONF_SPEAKER,
     CONF_TASK_STACK_IN_PSRAM,
 )
 from esphome.core import CORE
@@ -27,6 +29,18 @@ MAX_BUFFER_SIZE = 1024 * PACKET_SIZE
 
 # The mDNS instance is "<12 hex digits>@<name>" and a DNS label holds 63 bytes
 MAX_NAME_BYTES = 50
+
+SPEAKER_SOURCE_PIPELINES = ("media_pipeline", "announcement_pipeline")
+
+
+def _pipeline_speakers(full_config: ConfigType, source_id) -> list:
+    return [
+        player[pipeline][CONF_SPEAKER]
+        for player in full_config.get("media_player", [])
+        if player.get(CONF_PLATFORM) == "speaker_source"
+        for pipeline in SPEAKER_SOURCE_PIPELINES
+        if pipeline in player and source_id in player[pipeline][CONF_SOURCES]
+    ]
 
 
 def _consume_sockets(config: ConfigType) -> ConfigType:
@@ -82,6 +96,13 @@ def _final_validate(config: ConfigType) -> ConfigType:
     ]
     if len(receivers) > 1:
         raise cv.Invalid("Only one AirPlay media source is supported")
+    # The source plays through one speaker, which it also stops when the sender skips, seeks or pauses
+    pipelines = len(_pipeline_speakers(full_config, config[CONF_ID]))
+    if pipelines != 1:
+        raise cv.Invalid(
+            f"The AirPlay media source '{config[CONF_ID]}' is in the sources of {pipelines} speaker_source "
+            "pipelines; add it to exactly one"
+        )
     return config
 
 
@@ -96,6 +117,8 @@ async def to_code(config: ConfigType) -> None:
     cg.add(var.set_service_name(config[CONF_NAME]))
     cg.add(var.set_port(config[CONF_PORT]))
     cg.add(var.set_buffer_size(config[CONF_BUFFER_SIZE]))
+    (speaker_id,) = _pipeline_speakers(CORE.config, config[CONF_ID])
+    cg.add(var.set_speaker(await cg.get_variable(speaker_id)))
     if config.get(CONF_TASK_STACK_IN_PSRAM):
         cg.add(var.set_task_stack_in_psram(True))
         psram.request_external_task_stack()

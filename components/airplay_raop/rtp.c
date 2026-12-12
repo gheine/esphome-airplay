@@ -450,6 +450,7 @@ static u16_t alac_decode(rtp_t *ctx, s16_t *dest, char *buf, int len) {
 
 	// esphome-airplay: a packet that does not decode plays as silence, so the timing holds
 	if (!decoded) {
+		ctx->cmd_cb(RAOP_PACKET, RAOP_PACKET_UNDECODABLE);
 		memset(dest, 0, ctx->frame_size * 4);
 		frames = ctx->frame_size;
 	}
@@ -536,6 +537,7 @@ static void buffer_put_packet(rtp_t *ctx, seq_t seqno, unsigned rtptime, bool fi
 	} else if (seq_order(ctx->ab_read, seqno + 1)) {
 		// recovered packet, not yet sent
 		ctx->resent_rec++;
+		ctx->cmd_cb(RAOP_PACKET, RAOP_PACKET_RECOVERED);  // esphome-airplay:
 		LOG_DEBUG("[%p]: packet recovered seqno:%hu rtptime:%u (W:%hu R:%hu)", ctx, seqno, rtptime, ctx->ab_write, ctx->ab_read);
 	} else {
         // too late
@@ -586,6 +588,7 @@ static void buffer_push_packet(rtp_t *ctx) {
 		if (now > playtime) {
 			LOG_DEBUG("[%p]: discarded frame now:%" PRIu32 " missed by:%d (W:%hu R:%hu)", ctx, now, (int) (now - playtime), ctx->ab_write, ctx->ab_read);  // esphome-airplay: format
 			ctx->discarded++;
+			ctx->cmd_cb(RAOP_PACKET, RAOP_PACKET_LATE);  // esphome-airplay:
 			curframe->ready = 0;
 		} else if (playtime - now <= hold) {
 			if (curframe->ready) {
@@ -595,6 +598,7 @@ static void buffer_push_packet(rtp_t *ctx) {
 				LOG_DEBUG("[%p]: created zero frame (W:%hu R:%hu)", ctx, ctx->ab_write, ctx->ab_read);
 				ctx->data_cb(silence_frame, ctx->frame_size * 4, playtime);
 				ctx->silent_frames++;
+				ctx->cmd_cb(RAOP_PACKET, RAOP_PACKET_LOST);  // esphome-airplay:
                 curframe->missed = 1;
 			}
 		} else {
